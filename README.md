@@ -121,14 +121,31 @@ All `/v1/*` routes require `Authorization: Bearer $SANDBOX_SECRET`. `GET /health
 | `GET` | `/health` | `{ "ok": true }` |
 | `PUT` | `/v1/sessions/{id}/files/{path}` | raw bytes → `{ path, size, mime }` |
 | `GET` | `/v1/sessions/{id}/files/{path}` | bytes + `Content-Type` |
-| `POST` | `/v1/sessions/{id}/execute` | `{ "code", "timeoutMs"? }` → `{ exitCode, stdout, stderr, timedOut, files }` |
-| `GET` | `/v1/sessions/{id}` | `{ files, alive }` |
+| `POST` | `/v1/sessions/{id}/execute` | `{ "code", "timeoutMs"?, "waitMs"? }` → `{ status, runId, elapsedMs, exitCode, stdout, stderr, timedOut, errorCode, kernelRestarted, files }` |
+| `GET` | `/v1/sessions/{id}/runs/{runId}?waitMs=` | same body as execute; `waitMs` long-polls up to 120s |
+| `DELETE` | `/v1/sessions/{id}/runs/{runId}` | stop the run; result has `errorCode: "cancelled"` |
+| `GET` | `/v1/sessions/{id}` | `{ files, alive, activeRunId }` |
 | `DELETE` | `/v1/sessions/{id}` | kill kernel + wipe workspace |
 
 - `sessionId`: `[A-Za-z0-9._-]{1,200}`
 - `path`: relative, no `..`, no absolute paths
 - `files` after execute: only files created or changed by **this** run (`__pycache__` skipped)
+- `.docx/.xlsx/.pptx/.odt/.ods/.odp/.epub/.zip` entries in `files` carry `valid`: `false` means a broken zip container (for example, the code crashed mid-save). Do not ship those.
 - Code is not passed through a shell
+
+### Long runs
+
+A run lives in the server, not in the HTTP request. Closing the request does not stop it.
+
+- `waitMs` omitted or `0`: the request waits for the whole run (old behaviour).
+- `waitMs > 0`: if the run finishes in time, you get the normal result with `status: "done"`. Otherwise you get `{ status: "running", runId, elapsedMs }` and the code keeps running. Poll `GET /runs/{runId}?waitMs=20000` until `status` is not `running`, then harvest `files`.
+- `status`: `running` | `done` | `failed`. `done` includes user errors (`exitCode != 0`) and `timeoutMs` expiry (`timedOut: true`, `errorCode: "timeout"`). `failed` means the run did not finish normally: `errorCode` is `oom`, `kernel_crash` or `cancelled`.
+- `kernelRestarted: true`: the kernel was restarted before this run (after a timeout, crash or cancel), so RAM variables from earlier runs are gone. Files stay.
+- On `oom` (the run was SIGKILLed) the kernel keeps the variables from before that run.
+- One active run per session. A second execute gets 409 `{ detail: { message, errorCode: "busy", runId } }`. File routes and `GET /v1/sessions/{id}` keep working while a run is active.
+- Finished results are kept for `SANDBOX_RUN_RESULT_SECONDS` (15 min) and the last 8 per session. After that `GET /runs/{runId}` is 404 `errorCode: "unknown_run"`.
+- Sessions with an active run are never reaped or evicted. If every kernel slot is busy, a new session gets 503 `errorCode: "busy"`.
+- `DELETE /v1/sessions/{id}` cancels the active run.
 
 Example — upload a CSV, plot it, download the PNG:
 
@@ -157,13 +174,17 @@ Authorization: Bearer $SANDBOX_SECRET
 
 | Tool | Role |
 | --- | --- |
-| `execute` | run Python in a persistent kernel |
+| `execute` | run Python in a persistent kernel (`wait_ms` as in [Long runs](#long-runs)) |
+| `execute_status` | backend only: poll a run by `run_id` (`wait_ms` up to 120s) |
+| `cancel_run` | backend only: stop a run |
 | `write_file` | put bytes into the workspace (`utf-8` or `base64`) |
 | `read_file` | harvest bytes (`base64` by default) |
 | `list_files` | workspace listing + whether the kernel is alive |
 | `delete_session` | kill kernel and wipe disk |
 
 `session_id` is an argument on every tool — it is the sandbox session, not the MCP protocol session. A backend that talks MCP should inject `session_id` itself and expose only `execute({ code })` to the model.
+
+While `execute` waits, the server sends a progress notification every 10s if the client passed a `progressToken`. The streamable HTTP stream also pings every 15s.
 
 ## Preinstalled libraries
 
@@ -202,7 +223,9 @@ After changing `requirements-*.txt`, rebuild the matching flavor.
 
 | Limit | Default |
 | --- | --- |
-| Execute timeout | 30s (max 120s) |
+| Execute timeout | 30s (max 300s) |
+| Status long-poll | max 120s |
+| Finished run results | 15 min, last 8 per session |
 | Code size | 200_000 characters |
 | Captured stdout / stderr | ~1 MB |
 | Single file | 20 MB |
@@ -221,6 +244,8 @@ Tune with env vars:
 | `SANDBOX_IDLE_KERNEL_SECONDS` | `900` |
 | `SANDBOX_IDLE_WORKSPACE_SECONDS` | `900` |
 | `SANDBOX_MAX_WORKSPACE_BYTES` | `209715200` |
+| `SANDBOX_MAX_TIMEOUT_MS` | `300000` |
+| `SANDBOX_RUN_RESULT_SECONDS` | `900` |
 
 ## Security
 
@@ -290,12 +315,18 @@ Do not pass `--init`.
 Base: `$SANDBOX_URL` (no trailing slash).
 
 1. `PUT /v1/sessions/{sessionId}/files/{path}` — raw body = file bytes. Relative path only. 200 `{ path, size, mime }`. 413 if file > 20MB or workspace > ~200MB.
-2. `POST /v1/sessions/{sessionId}/execute` — JSON `{ "code", "timeoutMs"? }` (default 30000, max 120000). 200 `{ exitCode, stdout, stderr, timedOut, files: [{ path, size, mime }] }`. `files` = created/changed by THIS run. Paths are relative (`report.xlsx`, not `/workspace/report.xlsx`).
-3. `GET /v1/sessions/{sessionId}/files/{path}` — raw bytes.
-4. `GET /v1/sessions/{sessionId}` → `{ files, alive }`.
-5. `DELETE /v1/sessions/{sessionId}` → kill kernel + wipe workspace.
+2. `POST /v1/sessions/{sessionId}/execute` — JSON `{ "code", "timeoutMs"?, "waitMs"? }` (timeout default 30000, max 300000). 200 `{ status, runId, elapsedMs, exitCode, stdout, stderr, timedOut, errorCode, kernelRestarted, files: [{ path, size, mime, valid? }] }`. `files` = created/changed by THIS run. Paths are relative (`report.xlsx`, not `/workspace/report.xlsx`). Skip files with `valid: false` (broken Office/zip).
+   - `waitMs` = how long THIS request waits (our N, e.g. 20000). If the run is not done by then: 200 `{ status: "running", runId, elapsedMs }`; the code keeps running. `waitMs` omitted = wait for the whole run.
+   - `status`: `done` (finished; may have `exitCode != 0` or `timedOut: true`) or `failed` (`errorCode`: `oom` | `kernel_crash` | `cancelled`).
+   - `kernelRestarted: true` = RAM variables from earlier runs are gone.
+   - 409 `{ detail: { message, errorCode: "busy", runId } }` if the session already has a running run.
+3. `GET /v1/sessions/{sessionId}/runs/{runId}?waitMs=20000` — same body as execute. Long-polls up to `waitMs` (max 120000). 404 `errorCode: "unknown_run"` after the result expires (15 min).
+4. `DELETE /v1/sessions/{sessionId}/runs/{runId}` — stop a run.
+5. `GET /v1/sessions/{sessionId}/files/{path}` — raw bytes.
+6. `GET /v1/sessions/{sessionId}` → `{ files, alive, activeRunId }`.
+7. `DELETE /v1/sessions/{sessionId}` → cancel the run, kill kernel, wipe workspace.
 
-MCP is the same service at `$SANDBOX_URL/mcp`. Tools: `execute`, `write_file`, `read_file`, `list_files`, `delete_session`. Each tool takes `session_id`. This backend injects `session_id`; the model only sees `execute` with `{ "code": string }`.
+MCP is the same service at `$SANDBOX_URL/mcp`. Tools: `execute` (+ `wait_ms`), `execute_status`, `cancel_run`, `write_file`, `read_file`, `list_files`, `delete_session`. Each tool takes `session_id`. This backend injects `session_id`; the model only sees `execute` with `{ "code": string }`. `execute_status` and `cancel_run` are for the backend only.
 
 Files enter the sandbox via PUT / `write_file` from the backend. There is no `pip`; extra packages are not installable at runtime.
 
@@ -308,7 +339,7 @@ Files enter the sandbox via PUT / `write_file` from the backend. There is no `pi
 - installed packages depend on the image flavor (`zero` = stdlib; `small` = openpyxl, python-docx, reportlab, python-pptx, pandas, pypandoc, matplotlib, numpy, PyMuPDF, aspose-slides, pillow; `gpt` = ChatGPT-style scientific stack including scipy/sklearn/torch CPU)
 - do not import anything else; there is no pip
 
-Backend loop: rehydrate files if needed → POST execute → GET each new file into OUR blob store → return stdout/stderr/exitCode plus `{ name, url, path, mime, size }` → persist those URLs on the chat message.
+Backend loop: rehydrate files if needed → POST execute with `waitMs` → if `done`, GET each new file into OUR blob store → return stdout/stderr/exitCode plus `{ name, url, path, mime, size }` → persist those URLs on the chat message. If `running`, tell the model the file will arrive as a separate message, then poll `GET /runs/{runId}` in a background job and post the files when it is done.
 
 ## Do not
 

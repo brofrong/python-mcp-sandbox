@@ -5,7 +5,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from typing import NoReturn
 
-from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from sandbox.auth_asgi import BearerAuthASGI, init_bearer_secret
@@ -14,28 +14,44 @@ from sandbox.mcp_server import make_mcp_app, mcp
 from sandbox.ops import (
     DEFAULT_TIMEOUT_MS,
     MAX_CODE_CHARS,
+    MAX_STATUS_WAIT_MS,
     MAX_TIMEOUT_MS,
     MIN_TIMEOUT_MS,
     SandboxOpError,
-    delete_session as delete_session_op,
-    execute as execute_op,
-    get_file as get_file_op,
     get_session,
     put_file,
+)
+from sandbox.ops import (
+    cancel_run as cancel_run_op,
+)
+from sandbox.ops import (
+    delete_session as delete_session_op,
+)
+from sandbox.ops import (
+    execute as execute_op,
+)
+from sandbox.ops import (
+    get_file as get_file_op,
+)
+from sandbox.ops import (
+    run_status as run_status_op,
 )
 from sandbox.paths import MAX_FILE_BYTES
 
 logger = configure_logger("sandbox.api")
+configure_logger("sandbox.runs")
 mcp_asgi = make_mcp_app()
 
 
 class ExecuteBody(BaseModel):
     code: str = Field(min_length=1, max_length=MAX_CODE_CHARS)
     timeoutMs: int = Field(default=DEFAULT_TIMEOUT_MS, ge=MIN_TIMEOUT_MS, le=MAX_TIMEOUT_MS)
+    # 0 = wait for the whole run (old behaviour). Otherwise answer status=running after waitMs.
+    waitMs: int = Field(default=0, ge=0, le=MAX_TIMEOUT_MS)
 
 
 def raise_op(error: SandboxOpError) -> NoReturn:
-    raise HTTPException(status_code=error.status_code, detail=error.detail) from error
+    raise HTTPException(status_code=error.status_code, detail=error.http_detail()) from error
 
 
 async def read_body_capped(request: Request, cap: int) -> bytes:
@@ -159,9 +175,45 @@ async def execute_route(session_id: str, body: ExecuteBody) -> dict[str, object]
             "api",
             "execute",
             session_id,
-            lambda: execute_op(session_id, body.code, body.timeoutMs),
+            lambda: execute_op(session_id, body.code, body.timeoutMs, body.waitMs),
             code_chars=len(body.code),
             timeout_ms=body.timeoutMs,
+            wait_ms=body.waitMs,
+        )
+    except SandboxOpError as error:
+        raise_op(error)
+
+
+@fastapi_app.get("/v1/sessions/{session_id}/runs/{run_id}")
+async def run_status_route(
+    session_id: str,
+    run_id: str,
+    wait_ms: int = Query(default=0, ge=0, le=MAX_STATUS_WAIT_MS, alias="waitMs"),
+) -> dict[str, object]:
+    try:
+        return await logged_call(
+            logger,
+            "api",
+            "execute_status",
+            session_id,
+            lambda: run_status_op(session_id, run_id, wait_ms),
+            run_id=run_id,
+            wait_ms=wait_ms,
+        )
+    except SandboxOpError as error:
+        raise_op(error)
+
+
+@fastapi_app.delete("/v1/sessions/{session_id}/runs/{run_id}")
+async def cancel_run_route(session_id: str, run_id: str) -> dict[str, object]:
+    try:
+        return await logged_call(
+            logger,
+            "api",
+            "cancel_run",
+            session_id,
+            lambda: cancel_run_op(session_id, run_id),
+            run_id=run_id,
         )
     except SandboxOpError as error:
         raise_op(error)

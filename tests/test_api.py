@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 import tempfile
@@ -18,6 +19,38 @@ from sandbox.ops import SandboxOpError, require_session_id
 from sandbox.paths import resolve_relative, workspace_dir
 
 AUTH = {"Authorization": "Bearer test-secret"}
+
+_client_cm: TestClient | None = None
+_client: TestClient | None = None
+
+
+def shared_client() -> TestClient:
+    # The MCP session manager can run once per process, so every class shares one app lifespan.
+    global _client_cm, _client
+    if _client is None:
+        _client_cm = TestClient(app)
+        _client = _client_cm.__enter__()
+    return _client
+
+
+def close_kernels(client: TestClient) -> None:
+    # Workers belong to the client's event loop; stop them there before other loops run.
+    from sandbox.sessions import manager
+
+    client.portal.call(manager.close)
+
+
+def tearDownModule() -> None:
+    if _client_cm is not None:
+        _client_cm.__exit__(None, None, None)
+
+
+class OwnLoopTestCase(unittest.IsolatedAsyncioTestCase):
+    # Each test gets a fresh loop; stop the workers it started before that loop closes.
+    async def asyncTearDown(self) -> None:
+        from sandbox.sessions import manager
+
+        await manager.close()
 
 
 class SessionIdValidationTest(unittest.TestCase):
@@ -65,12 +98,11 @@ class WorkerEnvTest(unittest.TestCase):
 class SandboxApiTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls._client_cm = TestClient(app)
-        cls.client = cls._client_cm.__enter__()
+        cls.client = shared_client()
 
     @classmethod
     def tearDownClass(cls) -> None:
-        cls._client_cm.__exit__(None, None, None)
+        close_kernels(cls.client)
 
     def test_health_is_public(self) -> None:
         response = self.client.get("/health")
@@ -441,7 +473,7 @@ class SandboxApiTest(unittest.TestCase):
         self.assertLess(response.status_code, 500)
 
 
-class SandboxMcpTest(unittest.IsolatedAsyncioTestCase):
+class SandboxMcpTest(OwnLoopTestCase):
     async def test_execute_write_and_read_via_mcp(self) -> None:
         from mcp import Client
 
@@ -452,7 +484,15 @@ class SandboxMcpTest(unittest.IsolatedAsyncioTestCase):
             names = {tool.name for tool in listed.tools}
             self.assertEqual(
                 names,
-                {"execute", "write_file", "read_file", "list_files", "delete_session"},
+                {
+                    "execute",
+                    "execute_status",
+                    "cancel_run",
+                    "write_file",
+                    "read_file",
+                    "list_files",
+                    "delete_session",
+                },
             )
             written = await client.call_tool(
                 "write_file",
@@ -596,7 +636,7 @@ class SandboxMcpTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("boom", messages)
 
 
-class SandboxReapTest(unittest.IsolatedAsyncioTestCase):
+class SandboxReapTest(OwnLoopTestCase):
     async def test_workspace_idle_default_is_15_minutes(self) -> None:
         import sandbox.sessions as sessions
 
@@ -688,6 +728,351 @@ class SandboxReapTest(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(mtime, time.time() - 5)
         finally:
             await manager.delete(sid, delete_workspace=True)
+
+
+class AsyncRunApiTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.client = shared_client()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        close_kernels(cls.client)
+
+    def execute(self, sid: str, code: str, **extra: object) -> dict[str, object]:
+        response = self.client.post(
+            f"/v1/sessions/{sid}/execute",
+            headers=AUTH,
+            json={"code": code, **extra},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def status(self, sid: str, run_id: str, wait_ms: int = 0) -> dict[str, object]:
+        response = self.client.get(
+            f"/v1/sessions/{sid}/runs/{run_id}",
+            headers=AUTH,
+            params={"waitMs": wait_ms},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def test_short_execute_is_done_with_run_id(self) -> None:
+        body = self.execute("async-short", "print(1)", waitMs=5000)
+        self.assertEqual(body["status"], "done")
+        self.assertIsInstance(body["runId"], str)
+        self.assertEqual(body["stdout"], "1\n")
+        self.assertIsNone(body["errorCode"])
+        self.assertFalse(body["kernelRestarted"])
+
+    def test_execute_without_wait_ms_still_blocks_until_done(self) -> None:
+        body = self.execute("async-legacy", "import time; time.sleep(0.3); print('ok')")
+        self.assertEqual(body["status"], "done")
+        self.assertEqual(body["stdout"], "ok\n")
+
+    def test_long_execute_returns_running_and_keeps_going(self) -> None:
+        sid = "async-long"
+        started = time.monotonic()
+        body = self.execute(
+            sid,
+            "import time\n"
+            "time.sleep(0.8)\n"
+            "open('late.txt', 'w').write('done')\n"
+            "print('finished')\n",
+            waitMs=100,
+        )
+        self.assertLess(time.monotonic() - started, 0.7)
+        self.assertEqual(body["status"], "running")
+        self.assertGreaterEqual(body["elapsedMs"], 0)
+        self.assertNotIn("files", body)
+        self.assertFalse((workspace_dir(sid) / "late.txt").exists())
+        final = self.status(sid, str(body["runId"]), wait_ms=10_000)
+        self.assertEqual(final["status"], "done")
+        self.assertEqual(final["runId"], body["runId"])
+        self.assertEqual(final["exitCode"], 0)
+        self.assertEqual(final["stdout"], "finished\n")
+        self.assertTrue(any(item["path"] == "late.txt" for item in final["files"]))
+        again = self.status(sid, str(body["runId"]))
+        self.assertEqual(again["status"], "done")
+
+    def test_status_without_wait_returns_running_immediately(self) -> None:
+        sid = "async-poll"
+        body = self.execute(sid, "import time; time.sleep(1)", waitMs=50)
+        started = time.monotonic()
+        polled = self.status(sid, str(body["runId"]))
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(polled["status"], "running")
+        self.status(sid, str(body["runId"]), wait_ms=10_000)
+
+    def test_second_execute_while_running_is_busy(self) -> None:
+        sid = "async-busy"
+        first = self.execute(sid, "import time; time.sleep(1)", waitMs=50)
+        second = self.client.post(
+            f"/v1/sessions/{sid}/execute",
+            headers=AUTH,
+            json={"code": "print(2)"},
+        )
+        self.assertEqual(second.status_code, 409)
+        detail = second.json()["detail"]
+        self.assertEqual(detail["errorCode"], "busy")
+        self.assertEqual(detail["runId"], first["runId"])
+        self.status(sid, str(first["runId"]), wait_ms=10_000)
+
+    def test_file_ops_do_not_wait_for_running_code(self) -> None:
+        sid = "async-files"
+        first = self.execute(sid, "import time; time.sleep(2)", waitMs=50)
+        started = time.monotonic()
+        put = self.client.put(
+            f"/v1/sessions/{sid}/files/uploads/new.txt",
+            content=b"hi",
+            headers=AUTH,
+        )
+        got = self.client.get(f"/v1/sessions/{sid}/files/uploads/new.txt", headers=AUTH)
+        listed = self.client.get(f"/v1/sessions/{sid}", headers=AUTH)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(put.status_code, 200)
+        self.assertEqual(got.content, b"hi")
+        self.assertEqual(listed.json()["activeRunId"], first["runId"])
+        self.status(sid, str(first["runId"]), wait_ms=10_000)
+        idle = self.client.get(f"/v1/sessions/{sid}", headers=AUTH)
+        self.assertIsNone(idle.json()["activeRunId"])
+
+    def test_cancel_run_keeps_workspace(self) -> None:
+        sid = "async-cancel"
+        self.client.put(f"/v1/sessions/{sid}/files/keep.txt", content=b"x", headers=AUTH)
+        first = self.execute(sid, "import time; time.sleep(30)", waitMs=50)
+        started = time.monotonic()
+        cancelled = self.client.delete(
+            f"/v1/sessions/{sid}/runs/{first['runId']}",
+            headers=AUTH,
+        )
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(cancelled.status_code, 200)
+        self.assertEqual(cancelled.json()["status"], "failed")
+        self.assertEqual(cancelled.json()["errorCode"], "cancelled")
+        self.assertTrue((workspace_dir(sid) / "keep.txt").is_file())
+        after = self.status(sid, str(first["runId"]))
+        self.assertEqual(after["errorCode"], "cancelled")
+        again = self.execute(sid, "print('back')")
+        self.assertEqual(again["stdout"], "back\n")
+        self.assertTrue(again["kernelRestarted"])
+
+    def test_unknown_run_is_404(self) -> None:
+        response = self.client.get("/v1/sessions/async-none/runs/nope", headers=AUTH)
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.json()["detail"]["errorCode"], "unknown_run")
+
+    def test_run_id_is_scoped_to_session(self) -> None:
+        body = self.execute("async-owner", "print(1)")
+        response = self.client.get(
+            f"/v1/sessions/async-other/runs/{body['runId']}",
+            headers=AUTH,
+        )
+        self.assertEqual(response.status_code, 404)
+
+    def test_timeout_sets_error_code_and_next_run_reports_restart(self) -> None:
+        sid = "async-timeout"
+        self.execute(sid, "value = 1")
+        body = self.execute(sid, "import time; time.sleep(5)", timeoutMs=200)
+        self.assertEqual(body["status"], "done")
+        self.assertTrue(body["timedOut"])
+        self.assertEqual(body["errorCode"], "timeout")
+        again = self.execute(sid, "print('value' in globals())")
+        self.assertEqual(again["stdout"], "False\n")
+        self.assertTrue(again["kernelRestarted"])
+        third = self.execute(sid, "print(3)")
+        self.assertFalse(third["kernelRestarted"])
+
+    def test_killed_process_reports_oom_and_keeps_earlier_state(self) -> None:
+        sid = "async-oom"
+        self.execute(sid, "value = 5")
+        body = self.execute(sid, "import os, signal; os.kill(os.getpid(), signal.SIGKILL)")
+        self.assertEqual(body["status"], "failed")
+        self.assertEqual(body["errorCode"], "oom")
+        self.assertIn("memory", body["stderr"])
+        again = self.execute(sid, "print(value)")
+        self.assertEqual(again["stdout"], "5\n")
+        self.assertFalse(again["kernelRestarted"])
+
+    def test_broken_office_file_is_marked_invalid(self) -> None:
+        body = self.execute(
+            "async-zip",
+            "import zipfile\n"
+            "open('bad.docx', 'wb').write(b'not a zip')\n"
+            "with zipfile.ZipFile('good.docx', 'w') as z:\n"
+            "    z.writestr('word/document.xml', '<w/>')\n"
+            "open('note.txt', 'w').write('x')\n",
+        )
+        files = {item["path"]: item for item in body["files"]}
+        self.assertIs(files["bad.docx"]["valid"], False)
+        self.assertIs(files["good.docx"]["valid"], True)
+        self.assertNotIn("valid", files["note.txt"])
+
+    def test_quota_applies_to_async_runs(self) -> None:
+        import sandbox.ops as ops
+
+        sid = "async-quota"
+        original = ops.MAX_WORKSPACE_BYTES
+        ops.MAX_WORKSPACE_BYTES = 8
+        try:
+            body = self.execute(
+                sid,
+                "import time\n"
+                "time.sleep(0.3)\n"
+                "open('huge.txt', 'wb').write(b'x' * 64)\n",
+                waitMs=50,
+            )
+            self.assertEqual(body["status"], "running")
+            final = self.status(sid, str(body["runId"]), wait_ms=10_000)
+        finally:
+            ops.MAX_WORKSPACE_BYTES = original
+        self.assertEqual(final["errorCode"], "workspace_quota")
+        self.assertFalse((workspace_dir(sid) / "huge.txt").exists())
+
+    def test_delete_session_cancels_active_run(self) -> None:
+        sid = "async-delete"
+        first = self.execute(sid, "import time; time.sleep(30)", waitMs=50)
+        deleted = self.client.delete(f"/v1/sessions/{sid}", headers=AUTH)
+        self.assertEqual(deleted.status_code, 200)
+        missing = self.client.get(f"/v1/sessions/{sid}/runs/{first['runId']}", headers=AUTH)
+        self.assertEqual(missing.status_code, 404)
+
+
+class KernelHandoffTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.client = shared_client()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        close_kernels(cls.client)
+
+    def execute(self, sid: str, code: str) -> dict[str, object]:
+        response = self.client.post(
+            f"/v1/sessions/{sid}/execute", headers=AUTH, json={"code": code}
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def test_stack_depth_does_not_grow_between_runs(self) -> None:
+        code = "import sys\nf=sys._getframe();n=0\nwhile f: n+=1; f=f.f_back\nprint(n)"
+        depths = [self.execute("kernel-depth", code)["stdout"] for _ in range(3)]
+        self.assertEqual(len(set(depths)), 1, depths)
+
+    def test_many_sequential_runs_keep_state_without_crashes(self) -> None:
+        sid = "kernel-many-runs"
+        self.execute(sid, "n = 0")
+        for i in range(400):
+            body = self.execute(sid, "n += 1")
+            self.assertIsNone(body["errorCode"], f"run {i}: {body}")
+        body = self.execute(sid, "print(n)")
+        self.assertEqual(body["stdout"], "400\n")
+        self.assertFalse(body["kernelRestarted"])
+
+
+class AsyncRunManagerTest(OwnLoopTestCase):
+    async def test_run_survives_cancelled_waiter(self) -> None:
+        from sandbox.ops import delete_session, execute, get_session, run_status
+
+        sid = "async-disconnect"
+        waiter = asyncio.create_task(
+            execute(
+                sid,
+                "import time\ntime.sleep(0.6)\nopen('after.txt', 'w').write('ok')\n",
+                30_000,
+            )
+        )
+        await asyncio.sleep(0.2)
+        waiter.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiter
+        info = await get_session(sid)
+        run_id = info["activeRunId"]
+        self.assertIsInstance(run_id, str)
+        final = await run_status(sid, str(run_id), 10_000)
+        self.assertEqual(final["status"], "done")
+        self.assertTrue(any(item["path"] == "after.txt" for item in final["files"]))
+        followup = await execute(sid, "print('next')", 30_000)
+        self.assertEqual(followup["stdout"], "next\n", followup)
+        await delete_session(sid)
+
+    async def test_eviction_skips_session_with_active_run(self) -> None:
+        import sandbox.sessions as sessions
+        from sandbox.ops import SandboxOpError
+
+        local = sessions.SessionManager()
+        original = sessions.MAX_KERNELS
+        sessions.MAX_KERNELS = 1
+        try:
+            run = await local.start_run("evict-busy", "import time; time.sleep(0.5)", 30_000)
+            with self.assertRaises(SandboxOpError) as caught:
+                await local.get("evict-new")
+            self.assertEqual(caught.exception.status_code, 503)
+            result = await local.wait_run(run, 10_000)
+            self.assertEqual(result["status"], "done")
+            await local.get("evict-new")
+        finally:
+            sessions.MAX_KERNELS = original
+            await local.close()
+
+    async def test_reap_skips_session_with_active_run(self) -> None:
+        import sandbox.sessions as sessions
+
+        local = sessions.SessionManager()
+        try:
+            run = await local.start_run("reap-busy", "import time; time.sleep(0.5)", 30_000)
+            session = await local.get("reap-busy")
+            session.last_used = time.time() - 10_000
+            await local.reap()
+            result = await local.wait_run(run, 10_000)
+            self.assertEqual(result["status"], "done")
+            self.assertEqual(result["errorCode"], None)
+        finally:
+            await local.close()
+
+
+class AsyncRunMcpTest(OwnLoopTestCase):
+    async def test_execute_status_and_cancel_tools(self) -> None:
+        from mcp import Client
+
+        from sandbox.mcp_server import mcp
+
+        async with Client(mcp) as client:
+            names = {tool.name for tool in (await client.list_tools()).tools}
+            self.assertIn("execute_status", names)
+            self.assertIn("cancel_run", names)
+            started = await client.call_tool(
+                "execute",
+                {
+                    "session_id": "mcp-async",
+                    "code": "import time; time.sleep(0.5); print('mcp')",
+                    "wait_ms": 50,
+                },
+            )
+            self.assertFalse(started.is_error)
+            body = started.structured_content
+            self.assertEqual(body["status"], "running")
+            final = await client.call_tool(
+                "execute_status",
+                {"session_id": "mcp-async", "run_id": body["runId"], "wait_ms": 10_000},
+            )
+            self.assertEqual(final.structured_content["status"], "done")
+            self.assertEqual(final.structured_content["stdout"], "mcp\n")
+            long_run = await client.call_tool(
+                "execute",
+                {"session_id": "mcp-async", "code": "import time; time.sleep(30)", "wait_ms": 50},
+            )
+            busy = await client.call_tool(
+                "execute",
+                {"session_id": "mcp-async", "code": "print(1)"},
+            )
+            self.assertTrue(busy.is_error)
+            cancelled = await client.call_tool(
+                "cancel_run",
+                {"session_id": "mcp-async", "run_id": long_run.structured_content["runId"]},
+            )
+            self.assertEqual(cancelled.structured_content["errorCode"], "cancelled")
+            await client.call_tool("delete_session", {"session_id": "mcp-async"})
 
 
 if __name__ == "__main__":

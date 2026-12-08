@@ -203,6 +203,8 @@ def _ensure_landlock() -> None:
 def _kernel_main(conn: socket.socket, *, apply_isolation: bool) -> None:
     if apply_isolation:
         os.chdir(WORKSPACE)
+    # One loop for every kernel generation: a forked successor returns here with the
+    # handed-off conn instead of recursing, so the stack stays flat across runs.
     while True:
         message = _recv_msg(conn)
         command = message.get("cmd")
@@ -212,28 +214,43 @@ def _kernel_main(conn: socket.socket, *, apply_isolation: bool) -> None:
         if command != "exec":
             _send_msg(conn, {"ok": False, "error": "unknown command"})
             continue
-        _kernel_exec(conn, str(message.get("code", "")))
+        successor_conn = _kernel_exec(conn, str(message.get("code", "")))
+        if successor_conn is not None:
+            conn = successor_conn
 
 
-def _kernel_exec(conn: socket.socket, code: str) -> None:
+def _kernel_exec(conn: socket.socket, code: str) -> socket.socket | None:
+    """Run code in a fork. Returns None in this kernel, or the conn in its successor."""
     local, remote = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     pid = os.fork()
     if pid == 0:
         conn.close()
         local.close()
-        _exec_child(remote, code)
-        os._exit(0)
+        return _exec_child(remote, code)
     remote.close()
-    os.waitpid(pid, 0)
+    _pid, status = os.waitpid(pid, 0)
+    if os.WIFSIGNALED(status):
+        # The forked run died (OOM killer, segfault). This process still holds the
+        # globals from before the run, so report the signal and keep serving.
+        local.close()
+        signum = os.WTERMSIG(status)
+        _send_msg(conn, {"ok": False, "error": f"killed by signal {signum}", "signal": signum})
+        return None
     result = _recv_msg(local)
+    # Hand conn over and wait for the successor's ack before closing our copy. If the
+    # only reference to conn sat in the SCM_RIGHTS queue, the unix-socket GC could flush
+    # it and the successor would read EOF. Replying only after the ack also keeps the
+    # supervisor's next command from racing the handoff.
+    with contextlib.suppress(OSError):
+        _send_fd(local, conn.fileno())
+        _recvall(local, 1)
     _send_msg(conn, result)
-    _send_fd(local, conn.fileno())
     conn.close()
     local.close()
     os._exit(0)
 
 
-def _exec_child(remote: socket.socket, code: str) -> None:
+def _exec_child(remote: socket.socket, code: str) -> socket.socket:
     # Landlock in this process so /proc/self is the process that runs user code.
     # CoreCLR (Aspose) fails if that directory was pinned to an ancestor pid.
     _ensure_landlock()
@@ -242,14 +259,14 @@ def _exec_child(remote: socket.socket, code: str) -> None:
         pid = os.fork()
     except OSError:
         _send_msg(remote, {"ok": True, **result})
-        return
+        os._exit(0)
     if pid != 0:
         os._exit(0)
     _send_msg(remote, {"ok": True, **result})
     handed = _recv_fd(remote)
+    remote.sendall(b"\x01")
     remote.close()
-    conn = socket.socket(fileno=handed)
-    _kernel_main(conn, apply_isolation=False)
+    return socket.socket(fileno=handed)
 
 
 def _supervisor_main(conn: socket.socket, result_fd: int) -> None:

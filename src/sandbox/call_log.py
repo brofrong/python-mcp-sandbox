@@ -4,7 +4,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
-from sandbox.ops import SandboxOpError
+from sandbox.errors import SandboxOpError
 
 T = TypeVar("T")
 
@@ -28,6 +28,15 @@ def log_execute_result(logger: logging.Logger, kind: str, session_id: str, resul
     if not isinstance(result, dict):
         logger.info("%s execute ok session_id=%s", kind, session_id)
         return
+    if result.get("status") == "running":
+        logger.info(
+            "%s execute running session_id=%s runId=%s elapsed_ms=%s",
+            kind,
+            session_id,
+            result.get("runId"),
+            result.get("elapsedMs"),
+        )
+        return
     exit_code = result.get("exitCode")
     timed_out = result.get("timedOut")
     if timed_out or exit_code not in (0, None):
@@ -35,11 +44,12 @@ def log_execute_result(logger: logging.Logger, kind: str, session_id: str, resul
         if len(stderr) > 500:
             stderr = stderr[:500] + "…"
         logger.warning(
-            "%s execute error session_id=%s exitCode=%s timedOut=%s stderr=%s",
+            "%s execute error session_id=%s exitCode=%s timedOut=%s errorCode=%s stderr=%s",
             kind,
             session_id,
             exit_code,
             timed_out,
+            result.get("errorCode"),
             stderr,
         )
         return
@@ -68,7 +78,7 @@ async def logged_call(
     except Exception:
         logger.exception("%s %s crashed session_id=%s", kind, name, session_id)
         raise
-    if name == "execute":
+    if name in ("execute", "execute_status", "cancel_run"):
         log_execute_result(logger, kind, session_id, result)
     else:
         logger.info("%s %s ok session_id=%s", kind, name, session_id)

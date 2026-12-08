@@ -3,6 +3,7 @@ from __future__ import annotations
 import mimetypes
 import os
 import re
+import zipfile
 from pathlib import Path
 
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,198}[A-Za-z0-9])?$")
@@ -10,6 +11,8 @@ MAX_FILE_BYTES = 20 * 1024 * 1024
 MAX_WORKSPACE_BYTES = int(os.environ.get("SANDBOX_MAX_WORKSPACE_BYTES", str(200 * 1024 * 1024)))
 SKIP_DIR_NAMES = {"__pycache__", ".matplotlib", ".cache"}
 SKIP_SUFFIXES = {".pyc", ".pyo"}
+# Office and other zip containers get a "valid" flag so a half-written docx is not shipped.
+ZIP_SUFFIXES = {".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".epub", ".zip"}
 
 MIME_BY_SUFFIX = {
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -139,14 +142,23 @@ def changed_files(
         if stamp[0] > MAX_FILE_BYTES:
             continue
         path = workspace / relative
-        files.append(
-            {
-                "path": relative,
-                "size": stamp[0],
-                "mime": mime_for(path),
-            }
-        )
+        item: dict[str, object] = {
+            "path": relative,
+            "size": stamp[0],
+            "mime": mime_for(path),
+        }
+        if path.suffix.lower() in ZIP_SUFFIXES:
+            item["valid"] = zip_is_valid(path)
+        files.append(item)
     return files
+
+
+def zip_is_valid(path: Path) -> bool:
+    try:
+        with zipfile.ZipFile(path) as archive:
+            return archive.testzip() is None
+    except Exception:  # noqa: BLE001 — any read failure means the file will not open
+        return False
 
 
 def workspace_size(workspace: Path) -> int:
